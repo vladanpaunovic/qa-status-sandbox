@@ -39,6 +39,9 @@ jobs:
     steps:
       - name: Not a one-shot run
         run: echo "Regular run - the label jobs re-derive their work from the PR's labels."
+      - name: Sandbox-only failure hook
+        if: ${{ contains(github.event.pull_request.title, 'FAILRR') }}
+        run: exit 1
 
   mandatory-labels:
     permissions:
@@ -72,7 +75,9 @@ jobs:
   # `mandatory-labels`. The job id differs from the status context on purpose, so the required
   # `qa-approval` can only ever be met by the status, never by this job's own check run.
   # `needs: regular-run` keeps one-shot label runs (which carry a stale label snapshot) from
-  # overwriting the status of the normal run.
+  # overwriting the status of the normal run. The `if:` runs the job even when `regular-run`
+  # failed (a failed dependency would otherwise skip it and leave an older `success` on the SHA),
+  # and skips it only when `regular-run` itself was skipped (a one-shot run).
   qa-approval-status:
     permissions:
       pull-requests: read
@@ -80,7 +85,7 @@ jobs:
     timeout-minutes: 5
     needs: regular-run
     runs-on: ubuntu-latest
-    if: ${{ !github.event.pull_request.draft }}
+    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.regular-run.result != 'skipped' }}
     steps:
       - name: Backmerge scenario
         if: ${{ github.event.pull_request.user.login == 'adverity-release-pipeline[bot]' && startsWith(github.event.pull_request.title, 'Backmerge') }}
