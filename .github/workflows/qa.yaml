@@ -1,17 +1,152 @@
-name: qa
+name: pr-label-checks
+
 on:
   pull_request:
-    types: [opened, labeled, unlabeled, synchronize]
+    types: [opened, ready_for_review, labeled, unlabeled, reopened, synchronize]
+
+# Nothing at workflow level: every job grants its own. A job that calls a reusable workflow grants
+# exactly the `permissions:` block that workflow declares (a called workflow can only narrow what its
+# caller grants, so its token is unchanged). `provision-environment.yaml` declares none; its token is
+# used only for checkout and the AWS OIDC role, everything else uses the App token.
+permissions: {}
+
+concurrency:
+  group: >-
+    ${{ github.workflow }}-${{
+    ((github.event.action == 'labeled' &&
+    (contains(fromJSON('["skill-evals", "skill-evals-all", "analyze-memory", "memory verified", "qa-regression"]'), github.event.label.name) ||
+    startsWith(github.event.label.name, 'integration-test-') ||
+    startsWith(github.event.label.name, 'qa-e2e-') ||
+    (github.event.label.name == 'RENOVATE' && github.event.pull_request.base.ref == 'develop'))) ||
+    (github.event.action == 'opened' && github.actor == 'renovatebot-adv[bot]' &&
+    github.event.pull_request.base.ref == 'develop')) &&
+    format('oneshot-{0}', github.run_id) || github.event.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  qa-approval-status:
+  regular-run:
+    if: >-
+      ${{ !((github.event.action == 'labeled' &&
+      (contains(fromJSON('["skill-evals", "skill-evals-all", "analyze-memory", "memory verified", "qa-regression"]'), github.event.label.name) ||
+      startsWith(github.event.label.name, 'integration-test-') ||
+      startsWith(github.event.label.name, 'qa-e2e-') ||
+      (github.event.label.name == 'RENOVATE' && github.event.pull_request.base.ref == 'develop'))) ||
+      (github.event.action == 'opened' && github.actor == 'renovatebot-adv[bot]' &&
+      github.event.pull_request.base.ref == 'develop')) }}
+    timeout-minutes: 5
     runs-on: ubuntu-latest
-    permissions:
-      statuses: write
+    permissions: {}
     steps:
-      - env:
+      - name: Not a one-shot run
+        run: echo "Regular run - the label jobs re-derive their work from the PR's labels."
+
+  mandatory-labels:
+    permissions:
+      pull-requests: read
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    if: ${{ !github.event.pull_request.draft }}
+    steps:
+      - name: Backmerge scenario
+        if: ${{ github.event.pull_request.user.login == 'adverity-release-pipeline[bot]' && startsWith(github.event.pull_request.title, 'Backmerge') }}
+        id: backmerge
+        run: |
+          echo "Backmerge scenario detected."
+          exit 0
+
+      - name: DO NOT MERGE label
+        if: ${{ steps.backmerge.outcome != 'success' && contains(github.event.pull_request.labels.*.name, 'DO NOT MERGE') }}
+        run: |
+          echo "DO NOT MERGE label exists should be removed."
+          exit 1
+
+      - name: Visual regression label
+        if: ${{ steps.backmerge.outcome != 'success' && contains(github.event.pull_request.labels.*.name, 'visual-regression') }}
+        run: |
+          echo "Visual regression label should be removed."
+          exit 1
+
+  # Reports the QA gate as a commit status (`qa-approval`) instead of failing the job: a missing
+  # QA APPROVED label is a *pending* status, which blocks merge once `qa-approval` is a required
+  # check, without showing red CI. Hard rules (DO NOT MERGE, visual-regression) stay in
+  # `mandatory-labels`. The job id differs from the status context on purpose, so the required
+  # `qa-approval` can only ever be met by the status, never by this job's own check run.
+  # `needs: regular-run` keeps one-shot label runs (which carry a stale label snapshot) from
+  # overwriting the status of the normal run.
+  qa-approval-status:
+    permissions:
+      pull-requests: read
+      statuses: write
+    timeout-minutes: 5
+    needs: regular-run
+    runs-on: ubuntu-latest
+    if: ${{ !github.event.pull_request.draft }}
+    steps:
+      - name: Backmerge scenario
+        if: ${{ github.event.pull_request.user.login == 'adverity-release-pipeline[bot]' && startsWith(github.event.pull_request.title, 'Backmerge') }}
+        id: backmerge
+        run: |
+          echo "Backmerge scenario detected."
+          exit 0
+
+      - name: Detect non-test changes
+        id: non-test-changes
+        if: ${{ steps.backmerge.outcome != 'success' && !contains(github.event.pull_request.labels.*.name, 'QA APPROVED') }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_FILES_API: /repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files
+        run: |
+          # The QA Approved label is only skipped for PRs that change actual test
+          # files (datatap-api-tests-py/, datatap-api-mocks/ or datatap-e2e-tests/),
+          # optionally accompanied by a changeset entry (.changeset/*.md). Anything
+          # else -- including a changeset-only PR -- still requires the label.
+          files=$(gh api --paginate "$PR_FILES_API" --jq '.[].filename')
+
+          # Files in the test-only dirs.
+          test_files=$(echo "$files" | grep -E '^(datatap-api-tests-py|datatap-api-mocks|datatap-e2e-tests)/' || true)
+
+          # Files that are neither test files nor a changeset markdown entry.
+          non_test=$(echo "$files" \
+            | grep -v -E '^(datatap-api-tests-py|datatap-api-mocks|datatap-e2e-tests)/' \
+            | grep -v -E '^\.changeset/[^/]+\.md$' \
+            | head -n 1 || true)
+
+          if [ -z "$test_files" ]; then
+            echo "any_changed=true" >> "$GITHUB_OUTPUT"
+            echo "No test changes detected; QA Approved label required."
+          elif [ -n "$non_test" ]; then
+            echo "any_changed=true" >> "$GITHUB_OUTPUT"
+            echo "Non-test changes detected (e.g. $non_test); QA Approved label required."
+          else
+            echo "any_changed=false" >> "$GITHUB_OUTPUT"
+            echo "Only test changes (and an optional changeset entry); skipping QA Approved label requirement."
+          fi
+
+      # Runs even when detection failed, so an earlier `success` on the same SHA cannot survive
+      # a label removal.
+      - name: Report qa-approval status
+        if: ${{ !cancelled() }}
+        env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BACKMERGE: ${{ steps.backmerge.outcome == 'success' }}
           HAS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'QA APPROVED') }}
+          QA_REQUIRED: ${{ steps.non-test-changes.outputs.any_changed == 'true' }}
+          DETECT_FAILED: ${{ steps.non-test-changes.outcome == 'failure' }}
         run: |
-          if [ "$HAS_LABEL" = "true" ]; then state=success; desc="QA APPROVED label present"; else state=pending; desc="Waiting for QA APPROVED label"; fi
-          gh api "repos/${{ github.repository }}/statuses/${HEAD_SHA}" -f state="$state" -f context="qa-approval" -f description="$desc"
+          if [ "$BACKMERGE" = "true" ]; then
+            state=success; desc="Backmerge: QA approval not required"
+          elif [ "$HAS_LABEL" = "true" ]; then
+            state=success; desc="QA APPROVED label present"
+          elif [ "$DETECT_FAILED" = "true" ]; then
+            state=error; desc="Could not check changed files; re-run this workflow"
+          elif [ "$QA_REQUIRED" = "true" ]; then
+            state=pending; desc="Waiting for QA APPROVED label"
+          else
+            state=success; desc="Only test changes: QA approval not required"
+          fi
+          echo "qa-approval: $state ($desc)"
+          gh api "repos/${{ github.repository }}/statuses/${HEAD_SHA}" \
+            -f state="$state" -f context="qa-approval" -f description="$desc" \
+            -f target_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+
