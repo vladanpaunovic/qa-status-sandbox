@@ -1,0 +1,17 @@
+name: qa
+on:
+  pull_request:
+    types: [opened, labeled, unlabeled, synchronize]
+jobs:
+  qa-approval:
+    runs-on: ubuntu-latest
+    permissions:
+      statuses: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HAS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'QA APPROVED') }}
+        run: |
+          if [ "$HAS_LABEL" = "true" ]; then state=success; desc="QA APPROVED label present"; else state=pending; desc="Waiting for QA APPROVED label"; fi
+          gh api "repos/${{ github.repository }}/statuses/${HEAD_SHA}" -f state="$state" -f context="qa-approval" -f description="$desc"
